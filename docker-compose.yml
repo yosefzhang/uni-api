@@ -1,11 +1,16 @@
 services:
   uni-api:
     container_name: uni-api
-    image: yym68686/uni-api:latest
+    image: uni-api:source-local
+    restart: unless-stopped
+    network_mode: bridge
+    # 环境相关的值（代理、限流水位等）全部放本地 .env，本文件与仓库保持一致
+    env_file:
+      - .env
     environment:
-      - CONFIG_URL=http://file_url/api.yaml
+      - TZ=Asia/Shanghai
     ports:
-      - 8001:8000
+      - "0.0.0.0:9211:8000"
     volumes:
       - ./api.yaml:/home/api.yaml
-      - ./uniapi_db:/home/data
+      - ./data:/home/data
