@@ -406,6 +406,8 @@ api_keys:
 
 Chat Completions 客户端可用相同的别名请求 `/v1/chat/completions`。模型 ID 以实际可访问的上游模型为准。参见 [Codex 模型目录](docs/codex-model-catalog.md)。
 
+外部管理前端接入请参见[模型能力配置接口](docs/model-capabilities.md)。
+
 ### 搜索渠道（`/v1/search`）
 
 要启用 `/v1/search`，需要在 `providers` 中配置包含 `search` 模型的渠道，并在 `api_keys[].model` 中显式授权 `provider/search`。

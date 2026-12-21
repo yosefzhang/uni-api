@@ -431,6 +431,8 @@ api_keys:
 
 Chat Completions clients can use the same aliases through `/v1/chat/completions`. Choose model IDs available to your upstream account. See the [Codex model catalog](docs/codex-model-catalog.md).
 
+For external admin integrations, see [model capability configuration](docs/model-capabilities.md).
+
 ### Search providers (`/v1/search`)
 
 To enable the `/v1/search` endpoint, configure providers that include the `search` model, then explicitly allow `provider/search` in `api_keys[].model`.

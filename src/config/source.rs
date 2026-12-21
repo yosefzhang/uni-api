@@ -1,9 +1,14 @@
 use crate::config::compiler::compile_snapshot_bytes;
 use crate::config::discovery::compile_snapshot_with_discovery;
+use crate::config::model_capabilities::{Edit, EditError};
+use crate::runtime::state::GatewayRuntime;
+use axum::http::StatusCode;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Debug)]
 pub enum RuntimeConfigSource {
@@ -79,6 +84,7 @@ pub struct RuntimeConfigPublisher {
     pub(crate) client: reqwest::Client,
     pub(crate) snapshot_path: Arc<PathBuf>,
     pub(crate) database_disabled: bool,
+    writer: Arc<tokio::sync::Mutex<String>>,
     pub(crate) discovery_cache: Arc<tokio::sync::Mutex<HashMap<String, Vec<String>>>>,
 }
 
@@ -105,19 +111,32 @@ impl RuntimeConfigPublisher {
             client,
             snapshot_path: Arc::new(PathBuf::from(snapshot_path)),
             database_disabled,
+            writer: Arc::default(),
             discovery_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         })
     }
 
     pub async fn publish(&self) -> Result<(), String> {
+        let mut revision = self.writer.lock().await;
+        self.publish_source(&mut revision).await
+    }
+
+    async fn publish_source(&self, revision: &mut String) -> Result<(), String> {
         let snapshot = self.compile_source().await?;
-        atomic_write(self.snapshot_path.as_ref(), &snapshot).await
+        let raw = GatewayRuntime::decode_snapshot(&snapshot)?;
+        atomic_write(self.snapshot_path.as_ref(), &snapshot).await?;
+        *revision = raw.revision;
+        Ok(())
     }
 
     pub(crate) async fn compile_source(&self) -> Result<Vec<u8>, String> {
         let raw = self.source.read(&self.client).await?;
+        self.compile(&raw).await
+    }
+
+    async fn compile(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
         compile_snapshot_with_discovery(
-            &raw,
+            raw,
             self.database_disabled,
             &self.client,
             &self.discovery_cache,
@@ -126,6 +145,7 @@ impl RuntimeConfigPublisher {
     }
 
     pub async fn apply_patch(&self, patch: &Value) -> Result<(), String> {
+        let mut revision = self.writer.lock().await;
         let RuntimeConfigSource::File(path) = &self.source else {
             return Err("runtime configuration is read-only when CONFIG_URL is remote".into());
         };
@@ -144,10 +164,11 @@ impl RuntimeConfigPublisher {
             self.database_disabled,
         )?;
         write_config_file(path, &config).await?;
-        self.publish().await
+        self.publish_source(&mut revision).await
     }
 
     pub async fn add_credits(&self, paid_key: &str, amount: f64) -> Result<f64, String> {
+        let mut revision = self.writer.lock().await;
         if !amount.is_finite() || amount <= 0.0 {
             return Err("amount must be positive".into());
         }
@@ -163,36 +184,88 @@ impl RuntimeConfigPublisher {
             .map_err(|error| format!("convert configuration for credits update: {error}"))?;
         let updated = credit_document(&mut config, paid_key, amount)?;
         write_config_file(path, &config).await?;
-        self.publish().await?;
+        self.publish_source(&mut revision).await?;
         Ok(updated)
+    }
+
+    pub(crate) fn capabilities_writable(&self) -> bool {
+        matches!(self.source, RuntimeConfigSource::File(_))
+    }
+
+    pub(crate) async fn edit_model_capabilities(
+        &self,
+        runtime: &GatewayRuntime,
+        edit: Edit,
+    ) -> Result<Value, (StatusCode, &'static str)> {
+        let RuntimeConfigSource::File(path) = &self.source else {
+            return Err((StatusCode::CONFLICT, "Remote configuration is read-only"));
+        };
+        let mut revision = self.writer.lock().await;
+        let unavailable = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Configuration update not confirmed; refresh before retrying",
+        );
+        let invalid = (
+            StatusCode::BAD_REQUEST,
+            "Invalid model capability configuration",
+        );
+        let path = tokio::fs::canonicalize(path)
+            .await
+            .map_err(|_| unavailable)?;
+        let raw = tokio::fs::read(&path).await.map_err(|_| unavailable)?;
+        let yaml: serde_yaml::Value = serde_yaml::from_slice(&raw).map_err(|_| invalid)?;
+        let mut config = serde_json::to_value(yaml).map_err(|_| invalid)?;
+        let view = edit.apply(&mut config).map_err(|error| match error {
+            EditError::Stale => (
+                StatusCode::CONFLICT,
+                "Model capabilities changed; refresh before retrying",
+            ),
+            EditError::Invalid => invalid,
+        })?;
+        let yaml = serde_yaml::to_string(&config).map_err(|_| invalid)?;
+        let snapshot = self.compile(yaml.as_bytes()).await.map_err(|_| invalid)?;
+        let candidate = GatewayRuntime::decode_snapshot(&snapshot).map_err(|_| invalid)?;
+        let mut mode = 0o600;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            mode &= tokio::fs::metadata(&path)
+                .await
+                .map_err(|_| unavailable)?
+                .permissions()
+                .mode();
+        }
+        // Prepare both files first. YAML remains authoritative if publication fails.
+        let staged_snapshot = prepare_write(&self.snapshot_path, &snapshot, 0o600)
+            .await
+            .map_err(|_| unavailable)?;
+        atomic_write_with_mode(&path, yaml.as_bytes(), mode)
+            .await
+            .map_err(|_| unavailable)?;
+        staged_snapshot
+            .publish(&self.snapshot_path)
+            .await
+            .map_err(|_| unavailable)?;
+        *revision = candidate.revision.clone();
+        runtime.install_local_snapshot(candidate).await;
+        Ok(view)
     }
 
     pub fn start_watcher(&self) {
         let publisher = self.clone();
         tokio::spawn(async move {
-            let mut last_revision = String::new();
             loop {
-                let snapshot = match publisher.source.read(&publisher.client).await {
-                    Ok(raw) => {
-                        compile_snapshot_with_discovery(
-                            &raw,
-                            publisher.database_disabled,
-                            &publisher.client,
-                            &publisher.discovery_cache,
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
+                let mut last_revision = publisher.writer.lock().await;
+                let snapshot = publisher.compile_source().await;
                 match snapshot {
                     Ok(snapshot) => {
                         let revision = serde_json::from_slice::<Value>(&snapshot)
                             .ok()
                             .and_then(|value| value.get("revision")?.as_str().map(str::to_owned))
                             .unwrap_or_default();
-                        if revision != last_revision {
+                        if revision != *last_revision {
                             match atomic_write(publisher.snapshot_path.as_ref(), &snapshot).await {
-                                Ok(()) => last_revision = revision,
+                                Ok(()) => *last_revision = revision,
                                 Err(error) => eprintln!(
                                     "{}",
                                     json!({
@@ -211,6 +284,7 @@ impl RuntimeConfigPublisher {
                         })
                     ),
                 }
+                drop(last_revision);
                 tokio::time::sleep(publisher.source.poll_interval()).await;
             }
         });
@@ -295,30 +369,64 @@ pub(crate) async fn write_config_file(path: &Path, config: &Value) -> Result<(),
 }
 
 pub(crate) async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(|error| format!("create snapshot directory {}: {error}", parent.display()))?;
-    let temporary = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("snapshot"),
-        std::process::id(),
-    ));
-    tokio::fs::write(&temporary, bytes)
-        .await
-        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+    atomic_write_with_mode(path, bytes, 0o600).await
+}
+
+async fn atomic_write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    prepare_write(path, bytes, mode).await?.publish(path).await
+}
+
+struct StagedFile(PathBuf);
+
+impl StagedFile {
+    async fn publish(self, path: &Path) -> Result<(), String> {
+        tokio::fs::rename(&self.0, path)
             .await
-            .map_err(|error| format!("chmod {}: {error}", temporary.display()))?;
+            .map_err(|error| format!("publish {}: {error}", path.display()))
     }
-    tokio::fs::rename(&temporary, path)
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn prepare_write(path: &Path, bytes: &[u8], mode: u32) -> Result<StagedFile, String> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    tokio::fs::create_dir_all(parent).await.map_err(|error| {
+        format!(
+            "create configuration directory {}: {error}",
+            parent.display()
+        )
+    })?;
+    let temporary = parent.join(format!(
+        ".uni-api.{}.{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = options
+        .open(&temporary)
         .await
-        .map_err(|error| format!("publish {}: {error}", path.display()))
+        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+    let staged = StagedFile(temporary);
+    file.write_all(bytes)
+        .await
+        .map_err(|error| format!("write {}: {error}", staged.0.display()))?;
+    file.flush()
+        .await
+        .map_err(|error| format!("flush {}: {error}", staged.0.display()))?;
+    Ok(staged)
 }
 
 #[cfg(test)]

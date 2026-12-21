@@ -70,6 +70,7 @@ impl GatewayRuntime {
     }
 
     pub async fn refresh(&self) -> Result<bool, String> {
+        let mut current_stamp = self.snapshot_stamp.lock().await;
         let metadata = match tokio::fs::metadata(self.path.as_ref()).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -79,13 +80,7 @@ impl GatewayRuntime {
             modified: metadata.modified().ok(),
             len: metadata.len(),
         };
-        if self
-            .snapshot_stamp
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|current| *current == stamp)
-        {
+        if current_stamp.as_ref() == Some(&stamp) {
             return Ok(false);
         }
         let bytes = match tokio::fs::read(self.path.as_ref()).await {
@@ -101,12 +96,12 @@ impl GatewayRuntime {
             .as_ref()
             .is_some_and(|snapshot| snapshot.revision.as_ref() == raw.revision)
         {
-            *self.snapshot_stamp.lock().await = Some(stamp);
+            *current_stamp = Some(stamp);
             return Ok(false);
         }
         let snapshot = self.build_snapshot(raw).await;
         *self.current.write().await = Some(snapshot.clone());
-        *self.snapshot_stamp.lock().await = Some(stamp);
+        *current_stamp = Some(stamp);
         eprintln!(
             "{}",
             json!({
@@ -117,6 +112,15 @@ impl GatewayRuntime {
             })
         );
         Ok(true)
+    }
+
+    // Share the refresh lock so a watcher that read an older snapshot cannot
+    // install it after this synchronous publication.
+    pub(crate) async fn install_local_snapshot(&self, raw: RawSnapshot) {
+        let mut stamp = self.snapshot_stamp.lock().await;
+        let snapshot = self.build_snapshot(raw).await;
+        *self.current.write().await = Some(snapshot);
+        *stamp = None;
     }
 
     pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<RawSnapshot, String> {

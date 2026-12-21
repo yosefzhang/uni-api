@@ -24,6 +24,7 @@ pub(crate) fn compile_config_document(
     let root = config
         .as_object()
         .ok_or_else(|| "uni-api configuration must be a mapping".to_owned())?;
+    crate::config::model_capabilities::validate(&config)?;
     validate_context_overrides(
         root.get("preferences")
             .and_then(|p| p.get(CONTEXT_OVERRIDES)),

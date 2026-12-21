@@ -1,3 +1,4 @@
+use crate::config::model_capabilities;
 use crate::runtime::context::AppState;
 use crate::transport::http::json_error;
 use axum::body::{to_bytes, Body};
@@ -40,6 +41,27 @@ pub async fn handle(
             .headers_mut()
             .insert("cache-control", HeaderValue::from_static("no-store"));
         return Some(response);
+    }
+    if *method == Method::GET && path == model_capabilities::PATH {
+        let mut state = state.clone();
+        state.runtime = state.runtime.for_request().await;
+        let response = match require_admin(&state, headers).await {
+            Err(response) => response,
+            Ok(()) => match state.runtime.snapshot().await {
+                Some(base) => json_response(
+                    StatusCode::OK,
+                    model_capabilities::view(
+                        &base.api_config,
+                        state.managed_config.as_ref().map_or_else(
+                            || state.config_publisher.capabilities_writable(),
+                            |managed| managed.applied_revision().is_some(),
+                        ),
+                    ),
+                ),
+                None => json_error(StatusCode::SERVICE_UNAVAILABLE, "Configuration unavailable"),
+            },
+        };
+        return Some(no_store(response));
     }
     if *method == Method::GET && path.starts_with("/v1/channel-settings") {
         if let Err(response) = require_admin(state, headers).await {
@@ -517,11 +539,12 @@ async fn channel_metrics_timeseries_response(
 }
 
 pub fn supports_mutation(method: &Method, path: &str) -> bool {
-    (*method == Method::POST
-        && matches!(
-            path,
-            crate::api::service_tier::PATH | crate::control::route_groups::PATH
-        ))
+    (*method == Method::PATCH && path == model_capabilities::PATH)
+        || (*method == Method::POST
+            && matches!(
+                path,
+                crate::api::service_tier::PATH | crate::control::route_groups::PATH
+            ))
         || ((*method == Method::PATCH || *method == Method::POST)
             && matches!(
                 path,
@@ -544,6 +567,22 @@ pub async fn handle_mutation(state: &AppState, request: Request) -> Response<Bod
     if request.uri().path().trim_end_matches('/') == crate::api::service_tier::PATH {
         return crate::api::service_tier::handle(state, request).await;
     }
+    if request.uri().path().trim_end_matches('/') == model_capabilities::PATH {
+        return no_store(match &state.managed_config {
+            Some(managed) => managed.mutate(state, request).await,
+            None => match read_capability_edit(state, request).await {
+                Ok(edit) => match state
+                    .config_publisher
+                    .edit_model_capabilities(&state.runtime, edit)
+                    .await
+                {
+                    Ok(view) => json_response(StatusCode::OK, view),
+                    Err((status, message)) => json_error(status, message),
+                },
+                Err(response) => response,
+            },
+        });
+    }
     if let Some(managed) = &state.managed_config {
         let path = request.uri().path().trim_end_matches('/');
         if !matches!(
@@ -554,6 +593,39 @@ pub async fn handle_mutation(state: &AppState, request: Request) -> Response<Bod
         }
     }
     handle_local_mutation(state, request).await
+}
+
+fn no_store(mut response: Response<Body>) -> Response<Body> {
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
+    response
+}
+
+pub(crate) async fn read_capability_edit(
+    state: &AppState,
+    request: Request,
+) -> Result<model_capabilities::Edit, Response<Body>> {
+    require_admin(state, request.headers()).await?;
+    let bytes = to_bytes(request.into_body(), crate::control::config_body_limit())
+        .await
+        .map_err(|_| {
+            json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Model capabilities request too large",
+            )
+        })?;
+    let invalid = || {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid model capabilities request",
+        )
+    };
+    // Serde also accepts positional arrays for derived structs; this API requires an object.
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
 pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) -> Response<Body> {
@@ -756,7 +828,8 @@ async fn models_response(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Re
     if query_value(uri, "client_version").is_some() {
         return codex_models_response(state, headers).await;
     }
-    let result = state.runtime.models_for_headers(headers).await;
+    let runtime = state.runtime.for_request().await;
+    let result = runtime.models_for_headers(headers).await;
     let models = match result {
         Ok(models) => models,
         Err(403) => return json_error(StatusCode::FORBIDDEN, "Invalid or missing API Key"),
@@ -767,11 +840,7 @@ async fn models_response(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Re
             );
         }
     };
-    let systemone_models = match state
-        .runtime
-        .models_for_endpoint(headers, "/v1/systemone")
-        .await
-    {
+    let systemone_models = match runtime.models_for_endpoint(headers, "/v1/systemone").await {
         Ok(models) => models,
         Err(403) => return json_error(StatusCode::FORBIDDEN, "Invalid or missing API Key"),
         Err(_) => {
@@ -781,6 +850,13 @@ async fn models_response(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Re
             );
         }
     };
+    let Some(snapshot) = runtime.snapshot().await else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Runtime configuration is not ready",
+        );
+    };
+    let capabilities = model_capabilities::records(&snapshot.api_config);
     json_response(
         StatusCode::OK,
         json!({
@@ -791,11 +867,16 @@ async fn models_response(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Re
                 "name": model, "description": "Configured uni-api model", "release_date": ""
             })).collect::<Vec<_>>(),
             "data": models.into_iter().map(|model| {
+                let record = capabilities.and_then(|map| model_capabilities::resolve(map, &model));
+                let field = |name| record.and_then(|entry| entry.get(name));
                 let mut item = json!({
-                    "id": model.clone(),
+                    "id": model,
                     "object": "model",
                     "created": MODEL_CREATED,
                     "owned_by": "uni-api",
+                    "context_window": field("context_window"),
+                    "max_output_tokens": field("max_output_tokens"),
+                    "supports_vision": field("supports_vision"),
                 });
                 if model == "gpt-6-astra" {
                     item["context_window"] = json!(600000);

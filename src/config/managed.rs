@@ -1,6 +1,7 @@
 //! Console-owned configuration. A fresh gateway can wait without a PVC, and
 //! an already serving gateway never replaces a verified bundle with a draft.
 use crate::api::platform::json_response;
+use crate::config::model_capabilities::{self, EditError};
 use crate::config::{compiler::compile_config_document, source};
 use crate::control::channels::{RestoreMutation, RetainedSnapshot};
 use crate::runtime::{context::AppState, state::GatewayRuntime};
@@ -395,6 +396,14 @@ impl ManagedConfig {
     // Use the existing gateway authorization and mutation semantics on a
     // detached copy, then commit to the console before exposing any change.
     pub(crate) async fn mutate(&self, state: &AppState, request: Request) -> Response<Body> {
+        let path = request.uri().path().trim_end_matches('/').to_owned();
+        if path == model_capabilities::PATH {
+            if let Err(response) =
+                crate::api::platform::require_admin(state, request.headers()).await
+            {
+                return response;
+            }
+        }
         let _writer = self.serial.lock().await;
         let Some(expected) = self.applied_revision() else {
             return json_error(
@@ -402,7 +411,6 @@ impl ManagedConfig {
                 "Publish the initial managed configuration before modifying it",
             );
         };
-        let path = request.uri().path().trim_end_matches('/').to_owned();
         let mut staged = state.clone();
         staged.runtime = detached(&state.runtime).await;
         let before = match snapshot_bundle(&staged.runtime).await {
@@ -411,8 +419,31 @@ impl ManagedConfig {
                 return json_error(StatusCode::SERVICE_UNAVAILABLE, "Configuration unavailable")
             }
         };
-        let (bundle, response, op) =
-            if matches!(path.as_str(), "/v1/api_config/update" | "/v1/add_credits") {
+        let (bundle, response, op) = match path.as_str() {
+            model_capabilities::PATH => {
+                let edit = match crate::api::platform::read_capability_edit(state, request).await {
+                    Ok(edit) => edit,
+                    Err(response) => return response,
+                };
+                let mut bundle = before.clone();
+                let view = match edit.apply(&mut bundle.base) {
+                    Ok(view) => view,
+                    Err(EditError::Invalid) => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            "Invalid model capability configuration",
+                        )
+                    }
+                    Err(EditError::Stale) => {
+                        return json_error(
+                            StatusCode::CONFLICT,
+                            "Model capabilities changed; refresh before retrying",
+                        )
+                    }
+                };
+                (bundle, json_response(StatusCode::OK, view), None)
+            }
+            "/v1/api_config/update" | "/v1/add_credits" => {
                 if let Err(response) =
                     crate::api::platform::require_admin(state, request.headers()).await
                 {
@@ -483,7 +514,8 @@ impl ManagedConfig {
                         None,
                     )
                 }
-            } else {
+            }
+            _ => {
                 let response = crate::api::platform::handle_local_mutation(&staged, request).await;
                 if response.status() != StatusCode::OK {
                     return response;
@@ -495,7 +527,8 @@ impl ManagedConfig {
                     );
                 };
                 (bundle, response, None)
-            };
+            }
+        };
         let changed_base = before.base != bundle.base;
         // Round-trip validation also proves that the next fresh pod can load
         // the exact version we are about to publish.
