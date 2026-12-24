@@ -265,8 +265,8 @@ pub(crate) fn build_headers(
         .map(endpoint_values)
         .unwrap_or_default();
     for name in passthrough {
-        headers.retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
         if let Some(value) = incoming.get(&name).and_then(|value| value.to_str().ok()) {
+            headers.retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
             headers.insert(name, value.to_owned());
         }
     }
@@ -315,5 +315,106 @@ pub(crate) fn normalize_upstream_url(base_url: &str, engine: &str, wants_compact
         base.to_owned()
     } else {
         format!("{base}/responses")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    fn test_provider(preferences: Map<String, Value>) -> Provider {
+        Provider {
+            engine_mode: "explicit".into(),
+            name: "provider-a".into(),
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            engine: "gpt".into(),
+            api_keys: Arc::new(vec!["upstream-key".into()]),
+            project_id: None,
+            private_key: None,
+            client_email: None,
+            aws_access_key: None,
+            aws_secret_key: None,
+            aws_session_token: None,
+            cf_account_id: None,
+            region: "global".into(),
+            models: Arc::new(HashMap::new()),
+            preferences: Arc::new(preferences),
+            excluded_endpoints: Arc::new(Vec::new()),
+            only_request_types: Arc::new(Vec::new()),
+            excluded_request_types: Arc::new(Vec::new()),
+            excluded_request_rules: Arc::new(Vec::new()),
+            cursor: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn hybrid_provider() -> Provider {
+        test_provider(Map::from_iter([
+            (
+                "headers".into(),
+                json!({
+                    "x-opencode-session": "static-session",
+                    "User-Agent": "uni-api-web/0.3.0",
+                }),
+            ),
+            (
+                "passthrough_request_headers".into(),
+                json!(["x-opencode-session", "User-Agent"]),
+            ),
+        ]))
+    }
+
+    #[test]
+    fn passthrough_headers_override_static_values() {
+        let provider = hybrid_provider();
+        let mut incoming = HeaderMap::new();
+        incoming.insert(
+            "x-opencode-session",
+            HeaderValue::from_static("client-session"),
+        );
+        incoming.insert("user-agent", HeaderValue::from_static("client-agent"));
+        let headers = build_headers(
+            &incoming,
+            &provider,
+            "provider-key",
+            "gpt",
+            false,
+            "request-a",
+            "attempt-a",
+        )
+        .unwrap();
+        assert_eq!(
+            headers.get("x-opencode-session").map(String::as_str),
+            Some("client-session")
+        );
+        assert_eq!(
+            headers.get("User-Agent").map(String::as_str),
+            Some("client-agent")
+        );
+    }
+
+    #[test]
+    fn missing_passthrough_headers_keep_static_fallback() {
+        let provider = hybrid_provider();
+        let headers = build_headers(
+            &HeaderMap::new(),
+            &provider,
+            "provider-key",
+            "gpt",
+            false,
+            "request-a",
+            "attempt-a",
+        )
+        .unwrap();
+        assert_eq!(
+            headers.get("x-opencode-session").map(String::as_str),
+            Some("static-session")
+        );
+        assert_eq!(
+            headers.get("User-Agent").map(String::as_str),
+            Some("uni-api-web/0.3.0")
+        );
     }
 }
